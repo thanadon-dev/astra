@@ -1,0 +1,98 @@
+name: Build Astra (Windows)
+
+# Zed's own workflows were removed from this fork: every one of them targets
+# paid runners (namespace-profile-*, self-32vcpu-windows-2022) and secrets we
+# do not have, and a dozen of them run on a schedule.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel to stamp into the build
+        type: choice
+        default: dev
+        options: [dev, nightly, preview, stable]
+  push:
+    tags: ["astra-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    env:
+      # Zed's release profile keeps debug info, which on Windows means multi-GB
+      # .pdb files. Hosted runners are disk-starved, so drop it.
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report disk and toolchain
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem |
+            Where-Object { $_.Used -ne $null } |
+            Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} |
+            Format-Table -AutoSize
+          cmake --version | Select-Object -First 1
+
+      - name: Ensure MSVC Spectre-mitigated libs
+        shell: pwsh
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $ip = & $vswhere -latest -products * -property installationPath
+          if (-not $ip) { throw "no Visual Studio installation found on the runner" }
+          # msvc_spectre_libs panics the build if these are absent, and they are
+          # not part of the C++ workload's recommended set.
+          $spectre = Get-ChildItem "$ip\VC\Tools\MSVC\*\lib\spectre\x64" -Directory -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($spectre) {
+            "already present: $($spectre.FullName)"
+          } else {
+            "installing Spectre-mitigated libs..."
+            $setup = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe"
+            # --installPath must be quoted inside the argument string or it is
+            # truncated at the first space and the modify silently no-ops.
+            $line = 'modify --installPath "' + $ip + '" --add Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre --quiet --norestart'
+            $p = Start-Process -FilePath $setup -ArgumentList $line -Wait -PassThru -NoNewWindow
+            if (-not (Get-ChildItem "$ip\VC\Tools\MSVC\*\lib\spectre\x64" -Directory -ErrorAction SilentlyContinue)) {
+              throw "Spectre libs still missing (installer exit $($p.ExitCode)) -- do not trust its exit code, the files are the truth"
+            }
+          }
+
+      - name: Stamp release channel
+        shell: bash
+        run: |
+          channel="${{ inputs.channel || 'dev' }}"
+          printf '%s' "$channel" > crates/zed/RELEASE_CHANNEL
+          echo "RELEASE_CHANNEL=$channel" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p zed
+
+      - name: Report disk after build
+        if: always()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem |
+            Where-Object { $_.Used -ne $null } |
+            Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} |
+            Format-Table -AutoSize
+
+      - name: Stage binary as astra.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/zed.exe dist/astra.exe
+          (Get-Item dist/astra.exe).VersionInfo | Format-List ProductName, FileVersion, CompanyName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astra-windows-x64-${{ inputs.channel || 'dev' }}
+          path: dist/astra.exe
+          if-no-files-found: error
